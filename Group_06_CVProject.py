@@ -325,20 +325,26 @@ SEARCH_X_MAX_FRAC = 0.92
 # Confidence thresholds. Deliberately conservative because the brief
 # penalises wrong detections at -10 pts per image whereas a flagged-as-
 # uncertain detection costs 0 points.
-MIN_DIP                  = 25      # min baseline-minus-row dip (gray levels)
-MIN_GAP_WIDTH_PX         = 2       # narrower than this is noise
-MAX_GAP_WIDTH_PX         = 20      # wider than this is not a thin weld gap
-MAX_COMPETITOR_RATIO     = 0.75    # ambiguous if 2nd peak >= 75 % of best
-COMPETITOR_SUPPRESS_PX   = 80      # exclusion radius around the best peak
-MAX_TEMPORAL_JUMP_PX     = 80      # max x-shift between successive valid frames
+MIN_DIP                = 25      # min baseline-minus-row dip (gray levels)
+MIN_GAP_WIDTH_PX       = 2       # narrower than this is noise
+MAX_GAP_WIDTH_PX       = 20      # wider than this is not a thin weld gap
+MAX_COMPETITOR_RATIO   = 0.75    # ambiguous if 2nd peak >= 75 % of best
+COMPETITOR_SUPPRESS_PX = 80      # exclusion radius around the best peak
+MAX_TEMPORAL_JUMP_PX   = 80      # max x-shift between successive valid frames
 
-# Brightness-symmetry check. The dark-run centre is only reliable when the
-# pipe surface on either side of the gap has comparable brightness. If one
-# side is dramatically brighter than the other (severe glare or shadow),
-# the geometric centre of the dark region drifts away from the true gap
-# centre and we prefer to reject the frame.
-SYMMETRY_WINDOW          = 100     # pixels each side of the gap to compare
-MAX_BRIGHTNESS_ASYMMETRY = 60      # max gray-level diff between left/right means
+# Glare-edge guard: a glare-edge "gap" has near-saturated pixels on one
+# side and a noticeably darker mid-tone on the other. A real thin gap
+# beside glare drops sharply from the saturation plateau into the dark
+# run (a steep edge); a glare-edge band is the bottom of a broad gentle
+# valley with no sharp transition. So when a candidate sits next to
+# one-sided glare we require both a narrow run and a sharp brightness
+# drop into the run from the bright side.
+SIDE_WINDOW_INNER_PX     = 5     # skip this many px next to the dark run
+SIDE_WINDOW_OUTER_PX     = 30    # window extends this far out from the run
+SATURATION_LEVEL         = 245   # any pixel >= this counts as saturated
+MIN_GLARE_SIDE_DIFF      = 40    # min |L max - R max| to call it one-sided
+MAX_GLARE_GAP_WIDTH_PX   = 15    # tighter width cap when next to glare
+MIN_GLARE_DROP_3PX       = 30    # min brightness fall in 3 px from glare
 
 SETS = ['Set 1', 'Set 2', 'Set 3']
 
@@ -437,27 +443,39 @@ def detect_weld_gap(image_path, prev_valid_x=None):
     gap_x = (left + right) // 2
     diag['gap_x'] = gap_x
 
-    # 3. Brightness symmetry. If one side of the gap is dramatically
-    # brighter than the other (severe glare or shadow), the dark-run
-    # centre is unreliable. Reject rather than report a wrong x.
-    half_w = width // 2
-    sym_left_start  = max(0, gap_x - SYMMETRY_WINDOW - half_w)
-    sym_left_end    = max(0, gap_x - half_w)
-    sym_right_start = min(w, gap_x + half_w)
-    sym_right_end   = min(w, gap_x + SYMMETRY_WINDOW + half_w)
+    # 3. Glare-neighbour guard — reject if either immediate side of the
+    # dark run contains near-saturated pixels, since the candidate is
+    # then sitting on the boundary of a blown-out region rather than in
+    # a real gap.
+    left_lo  = max(0, left - SIDE_WINDOW_OUTER_PX)
+    left_hi  = max(0, left - SIDE_WINDOW_INNER_PX)
+    right_lo = min(len(row), right + SIDE_WINDOW_INNER_PX + 1)
+    right_hi = min(len(row), right + SIDE_WINDOW_OUTER_PX + 1)
 
-    if (sym_left_end > sym_left_start and
-            sym_right_end > sym_right_start):
-        left_mean  = float(row[sym_left_start:sym_left_end].mean())
-        right_mean = float(row[sym_right_start:sym_right_end].mean())
-        asymmetry  = abs(left_mean - right_mean)
-        diag['asymmetry'] = asymmetry
-
-        if asymmetry > MAX_BRIGHTNESS_ASYMMETRY:
-            diag['reject_reason'] = (
-                f'asymmetric brightness ({asymmetry:.0f})'
-            )
-            return -1, 0, diag
+    if left_hi - left_lo >= 3 and right_hi - right_lo >= 3:
+        left_max  = float(row[left_lo:left_hi].max())
+        right_max = float(row[right_lo:right_hi].max())
+        one_side_saturated = (
+            (left_max >= SATURATION_LEVEL) != (right_max >= SATURATION_LEVEL)
+        )
+        if (one_side_saturated
+                and abs(left_max - right_max) > MIN_GLARE_SIDE_DIFF
+                and width > MAX_GLARE_GAP_WIDTH_PX):
+            # Bright side is whichever max hit saturation. Check the
+            # 3-pixel brightness fall stepping in from that side.
+            if left_max >= SATURATION_LEVEL and left - 3 >= 0:
+                drop3 = float(row[left - 3] - row[left])
+            elif right_max >= SATURATION_LEVEL and right + 3 < len(row):
+                drop3 = float(row[right + 3] - row[right])
+            else:
+                drop3 = float('inf')   # not enough room to test — keep
+            if drop3 < MIN_GLARE_DROP_3PX:
+                diag['reject_reason'] = (
+                    f'glare-edge band '
+                    f'(w={width}, drop3={drop3:.0f}, '
+                    f'L={left_max:.0f} R={right_max:.0f})'
+                )
+                return -1, 0, diag
 
     # 4. Uniqueness — suppress a window around the peak and check 2nd-best.
     suppressed = search.copy()
