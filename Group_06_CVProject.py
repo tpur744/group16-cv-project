@@ -89,12 +89,58 @@ SEARCH_X_MAX_FRAC = 0.92
 # Confidence thresholds. Deliberately conservative because the brief
 # penalises wrong detections at -10 pts per image whereas a flagged-as-
 # uncertain detection costs 0 points.
-MIN_DIP                = 25      # min baseline-minus-row dip (gray levels)
-MIN_GAP_WIDTH_PX       = 2       # narrower than this is noise
-MAX_GAP_WIDTH_PX       = 20      # wider than this is not a thin weld gap
-MAX_COMPETITOR_RATIO   = 0.75    # ambiguous if 2nd peak >= 75 % of best
-COMPETITOR_SUPPRESS_PX = 80      # exclusion radius around the best peak
-MAX_TEMPORAL_JUMP_PX   = 80      # max x-shift between successive valid frames
+#
+# Per-set thresholds. Sets 1 & 2 are "good weld gap quality" (+1 / -10),
+# so the optimal policy is "detect everything you can". Set 3 is "bad
+# weld gap quality" — the brief explicitly says it is unlikely many gaps
+# can be detected, and a wrong call (-10) only breaks even against a
+# correct call (+7) at p ≈ 0.588. The Set-3 row is therefore much
+# stricter, the assessor caps Set 3 at 28 points (~4 detections), so
+# there is no upside to being aggressive.
+#
+# Notes on the Set-3 numbers:
+#   MAX_GAP_WIDTH_PX = 12 — brief states max gap width is 0.5 mm and
+#     0.04607 mm/pixel ⇒ ~10.85 px. Anything wider on row 70 is a
+#     shadow / join / debris, not a thin weld gap.
+#   MAX_COMPETITOR_RATIO = 0.55 — Set 3 images frequently contain
+#     multiple gap-like dark features; only accept a clearly dominant
+#     peak.
+#   use_temporal_seed = False — with ~4 expected valid frames in 50,
+#     a wrong "first valid" would silently filter subsequent correct
+#     detections via the jump check; each Set-3 image must stand alone.
+#   col_continuity_rows / col_continuity_min_count — new gate that
+#     requires the candidate column to also be dark on several rows
+#     around y = 70. A real weld gap is a tall thin vertical feature;
+#     this rejects single-row artefacts that the row-only dip cannot
+#     distinguish.
+
+DEFAULT_PARAMS = {
+    'MIN_DIP':                25,
+    'MIN_GAP_WIDTH_PX':        2,
+    'MAX_GAP_WIDTH_PX':       20,
+    'MAX_COMPETITOR_RATIO':    0.75,
+    'COMPETITOR_SUPPRESS_PX': 80,
+    'MAX_TEMPORAL_JUMP_PX':   80,
+    'use_temporal_seed':      True,
+    'col_continuity_rows':    None,   # disabled for Sets 1 & 2
+    'col_continuity_min_count': 0,
+}
+
+SET3_PARAMS = {
+    **DEFAULT_PARAMS,
+    'MIN_DIP':                35,
+    'MAX_GAP_WIDTH_PX':       12,
+    'MAX_COMPETITOR_RATIO':    0.55,
+    'use_temporal_seed':      False,
+    'col_continuity_rows':    (60, 81),   # inspect rows y = 60..80
+    'col_continuity_min_count': 5,        # ≥ 5 of those rows must also dip
+}
+
+SET_PARAMS = {
+    'Set 1': DEFAULT_PARAMS,
+    'Set 2': DEFAULT_PARAMS,
+    'Set 3': SET3_PARAMS,
+}
 
 SETS = ['Set 1', 'Set 2', 'Set 3']
 
@@ -147,14 +193,15 @@ def _measure_dark_run_width(row, x, baseline):
 # Detection
 # ──────────────────────────────────────────────────────────────────────────
 
-def detect_weld_gap(image_path, prev_valid_x=None):
+def detect_weld_gap(image_path, prev_valid_x=None, params=DEFAULT_PARAMS):
     """Detect the weld-gap centre x on row 70 of a single image.
 
     Returns (gap_x, valid, diag).
       valid is 0 or 1; gap_x is -1 whenever valid is 0.
       diag is a dict used for rendering interim images.
     prev_valid_x is the most recent confirmed x in the same set, or None
-    if no valid detection has occurred yet."""
+    if no valid detection has occurred yet.
+    params is the per-set threshold dict (see SET_PARAMS)."""
     img = cv2.imread(image_path)
     if img is None:
         return -1, 0, None
@@ -193,7 +240,7 @@ def detect_weld_gap(image_path, prev_valid_x=None):
     # ── Confidence checks ────────────────────────────────────────────
 
     # 1. Dip must be strong enough in absolute terms.
-    if best_dip < MIN_DIP:
+    if best_dip < params['MIN_DIP']:
         diag['reject_reason'] = f'weak dip ({best_dip:.0f})'
         return -1, 0, diag
 
@@ -203,7 +250,8 @@ def detect_weld_gap(image_path, prev_valid_x=None):
     diag['run_left']  = left
     diag['run_right'] = right
 
-    if width < MIN_GAP_WIDTH_PX or width > MAX_GAP_WIDTH_PX:
+    if (width < params['MIN_GAP_WIDTH_PX']
+            or width > params['MAX_GAP_WIDTH_PX']):
         diag['reject_reason'] = f'bad width ({width} px)'
         return -1, 0, diag
 
@@ -212,13 +260,13 @@ def detect_weld_gap(image_path, prev_valid_x=None):
 
     # 3. Uniqueness — suppress a window around the peak and check 2nd-best.
     suppressed = search.copy()
-    s_lo = max(0, gap_x - COMPETITOR_SUPPRESS_PX)
-    s_hi = min(w, gap_x + COMPETITOR_SUPPRESS_PX)
+    s_lo = max(0, gap_x - params['COMPETITOR_SUPPRESS_PX'])
+    s_hi = min(w, gap_x + params['COMPETITOR_SUPPRESS_PX'])
     suppressed[s_lo:s_hi] = 0.0
     second_dip = float(suppressed.max())
     diag['second_dip'] = second_dip
 
-    if second_dip > MAX_COMPETITOR_RATIO * best_dip:
+    if second_dip > params['MAX_COMPETITOR_RATIO'] * best_dip:
         diag['reject_reason'] = (
             f'ambiguous (2nd peak {second_dip:.0f} vs {best_dip:.0f})'
         )
@@ -227,9 +275,43 @@ def detect_weld_gap(image_path, prev_valid_x=None):
     # 4. Temporal consistency with the previous valid detection.
     if prev_valid_x is not None:
         jump = abs(gap_x - prev_valid_x)
-        if jump > MAX_TEMPORAL_JUMP_PX:
+        if jump > params['MAX_TEMPORAL_JUMP_PX']:
             diag['reject_reason'] = (
                 f'temporal jump {jump} px from prev {prev_valid_x}'
+            )
+            return -1, 0, diag
+
+    # 5. Column-continuity (Set 3 only). A real weld gap is a tall thin
+    #    vertical structure: the dark column extends through many rows,
+    #    not just row 70. For each row in the configured band, compute a
+    #    per-row dip at the candidate column using a local baseline of
+    #    the same row, and require that several rows agree the column is
+    #    locally darker than its neighbourhood. This rejects one-row
+    #    specularities and isolated dark debris that pass the row-70
+    #    test by coincidence.
+    if params['col_continuity_rows'] is not None:
+        y_lo, y_hi = params['col_continuity_rows']
+        y_lo = max(0, y_lo)
+        y_hi = min(h, y_hi)
+        min_count = params['col_continuity_min_count']
+        per_row_threshold = 0.5 * params['MIN_DIP']
+
+        cb_half = max(1, params['COMPETITOR_SUPPRESS_PX'] // 2)
+        c_lo = max(0, gap_x - cb_half)
+        c_hi = min(w, gap_x + cb_half + 1)
+
+        agreeing = 0
+        for y in range(y_lo, y_hi):
+            row_y = gray[y, c_lo:c_hi].astype(np.float32)
+            local_baseline = float(np.median(row_y))
+            col_value      = float(gray[y, gap_x])
+            if local_baseline - col_value >= per_row_threshold:
+                agreeing += 1
+
+        diag['col_continuity_rows_agree'] = agreeing
+        if agreeing < min_count:
+            diag['reject_reason'] = (
+                f'no vertical continuity ({agreeing} rows agree)'
             )
             return -1, 0, diag
 
@@ -348,15 +430,17 @@ def process_set(set_name):
         print(f'[skip] {input_dir} contains no .jpg files')
         return
 
+    params       = SET_PARAMS.get(set_name, DEFAULT_PARAMS)
     results      = []
     prev_valid_x = None
 
     for name in image_files:
         path = os.path.join(input_dir, name)
-        gap_x, valid, diag = detect_weld_gap(path, prev_valid_x)
+        seed = prev_valid_x if params['use_temporal_seed'] else None
+        gap_x, valid, diag = detect_weld_gap(path, seed, params)
         save_interim_images(path, gap_x, valid, diag, out_dir)
 
-        if valid:
+        if valid and params['use_temporal_seed']:
             prev_valid_x = gap_x
 
         results.append([
