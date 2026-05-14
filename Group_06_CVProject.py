@@ -1,71 +1,3 @@
-"""
-MECHENG 709/710 Computer Vision Project - Weld Gap Detection
-=============================================================
-
-Detects the horizontal position of the weld gap on the green-line row
-(y = 70) of each input image, following the project brief.
-
-Folder layout (relative paths, per Fig. 6 of the brief):
-
-    Group_XX_CVProject.py
-    Set 1/                       Set 2/                Set 3/
-    InterimResultsOfSet1/        InterimResultsOfSet2/ InterimResultsOfSet3/
-
-For every processed image, the script writes:
-
-    ImageXXXX_B_InterimResult1.jpg   ROI with the green line drawn at y = 70
-    ImageXXXX_B_InterimResult2.jpg   ROI with the column "dip" signal overlaid
-    ImageXXXX_B_InterimResult3.jpg   ROI with Canny edges (shows gap-edge structure)
-    ImageXXXX_A_WeldGapPosition.JPG  ROI with the chosen gap centre marked
-
-For every set it writes the required CSV inside the InterimResults folder:
-
-    PositionResultsOfSet1.csv
-    PositionResultsOfSet2.csv
-    PositionResultsOfSet3.csv
-
-with columns:
-    ImageName, Weld gap position in pixel/integer,
-    Weld gap position valid? 0 = false, 1 = true
-
-
-Algorithm overview
-------------------
-The weld gap appears as a thin dark vertical line on a pink pipe surface.
-A naive "darkest column in the whole row" detector fails because the same
-row can contain darker non-gap features: vignetting on frame edges, deep
-shadows on the curved pipe, the back of the machine in the frame, etc.
-
-The gap is reliably the *local* darkness minimum on row 70 - darker than
-its own immediate neighbourhood - rather than the *global* darkest column.
-That distinction is what this script is built on.
-
-Pipeline:
-  1. Read row 70 of the grayscale image, averaged over y = 68 .. 72 to
-     suppress sensor noise without blurring the gap horizontally.
-  2. Build a wide local baseline (151-pixel moving average of the row).
-     The "dip" signal is baseline minus row, clipped to be non-negative -
-     positive only where a column is darker than its surroundings.
-  3. Restrict the search to the central 84 % of image width (8 % .. 92 %)
-     to ignore vignetting and frame edges.
-  4. The argmax of the dip is the candidate column. Refine it to the
-     centre of the dark run on row 70 specifically.
-  5. Validate the candidate against four confidence checks (below). If any
-     fails, return (-1, 0). The brief penalises wrong detections at
-     -10 pts per image whereas an honest "uncertain" costs 0 points, so
-     the algorithm is intentionally conservative - especially for Set 3.
-
-Confidence checks:
-  * Absolute dip exceeds a threshold (filters out very faint candidates).
-  * Dark run width is plausible (filters out broad shadows).
-  * No competing peak nearby is >= 75 % as strong (filters out ambiguous
-    images with several gap-like features).
-  * If a previous valid detection exists in the same set, the new one is
-    within MAX_TEMPORAL_JUMP_PX of it. The brief states horizontal strip
-    motion is bounded at 2 mm/s, and the camera resolution is
-    0.04607 mm/pixel, so successive frames cannot be far apart.
-"""
-
 import os
 import csv
 import cv2
@@ -77,7 +9,7 @@ import numpy as np
 # ──────────────────────────────────────────────────────────────────────────
 
 GREEN_LINE_Y     = 70        # row on which the gap position is reported
-ROI_HALF_HEIGHT  = 15        # ROI for saving = rows (y - 15) .. (y + 15)
+ROI_HALF_HEIGHT  = 65        # ROI for saving = rows (y - 50) .. (y + 50)
 ROW_BAND         = 2         # average y = (70 - 2) .. (70 + 2) when measuring
 BASELINE_WINDOW  = 151       # local-mean window width for the dip signal
 
@@ -104,22 +36,16 @@ SETS = ['Set 1', 'Set 2', 'Set 3']
 # ──────────────────────────────────────────────────────────────────────────
 
 def _row_profile(gray):
-    """Return the brightness profile along row 70, averaged over a small
-    vertical band (y = 68 .. 72) to suppress per-pixel noise."""
+    """Brightness profile along row 70, averaged over y = 68..72."""
     y0 = max(GREEN_LINE_Y - ROW_BAND, 0)
     y1 = min(GREEN_LINE_Y + ROW_BAND + 1, gray.shape[0])
     row = gray[y0:y1, :].astype(np.float32).mean(axis=0)
-    # 5-px box smoothing — light enough not to wash out a thin gap.
     row = np.convolve(row, np.ones(5) / 5, mode='same')
     return row
 
 
 def _dip_signal(row):
-    """Compute how much darker each column is than its local neighbourhood.
-
-    The wide moving-average baseline represents 'typical brightness here';
-    a real weld gap stands out as a positive dip below that baseline,
-    regardless of the global brightness of this particular image."""
+    """How much darker each column is than its local neighbourhood."""
     baseline = np.convolve(
         row, np.ones(BASELINE_WINDOW) / BASELINE_WINDOW, mode='same'
     )
@@ -127,10 +53,7 @@ def _dip_signal(row):
 
 
 def _measure_dark_run_width(row, x, baseline):
-    """Width of the contiguous dark run on row 70 that contains column x.
-    A pixel belongs to the run if it lies below the midpoint between the
-    local baseline and the depth of the dip at x. Returns (width, left,
-    right)."""
+    """Width of the contiguous dark run on row 70 containing column x."""
     if x < 0 or x >= len(row):
         return 0, x, x
     threshold = baseline[x] - 0.5 * (baseline[x] - row[x])
@@ -150,11 +73,7 @@ def _measure_dark_run_width(row, x, baseline):
 def detect_weld_gap(image_path, prev_valid_x=None):
     """Detect the weld-gap centre x on row 70 of a single image.
 
-    Returns (gap_x, valid, diag).
-      valid is 0 or 1; gap_x is -1 whenever valid is 0.
-      diag is a dict used for rendering interim images.
-    prev_valid_x is the most recent confirmed x in the same set, or None
-    if no valid detection has occurred yet."""
+    Returns (gap_x, valid, diag). valid is 0 or 1; gap_x is -1 when 0."""
     img = cv2.imread(image_path)
     if img is None:
         return -1, 0, None
@@ -167,7 +86,6 @@ def detect_weld_gap(image_path, prev_valid_x=None):
     row  = _row_profile(gray)
     dip, baseline = _dip_signal(row)
 
-    # Restrict search to the central band.
     x_lo = int(SEARCH_X_MIN_FRAC * w)
     x_hi = int(SEARCH_X_MAX_FRAC * w)
     search = dip.copy()
@@ -177,7 +95,6 @@ def detect_weld_gap(image_path, prev_valid_x=None):
     candidate_x = int(np.argmax(search))
     best_dip    = float(search[candidate_x])
 
-    # Build diagnostics for rendering interim images.
     y0 = GREEN_LINE_Y - ROI_HALF_HEIGHT
     y1 = GREEN_LINE_Y + ROI_HALF_HEIGHT + 1
     diag = {
@@ -189,8 +106,6 @@ def detect_weld_gap(image_path, prev_valid_x=None):
         'best_dip':      best_dip,
         'reject_reason': None,
     }
-
-    # ── Confidence checks ────────────────────────────────────────────
 
     # 1. Dip must be strong enough in absolute terms.
     if best_dip < MIN_DIP:
@@ -233,9 +148,8 @@ def detect_weld_gap(image_path, prev_valid_x=None):
             )
             return -1, 0, diag
 
-    # Final refinement (post-validation): move the reported x to the
-    # local dip peak inside the measured dark run. This does not
-    # re-check width or other validations; those have already passed.
+    # Final refinement: move the reported x to the local dip peak inside
+    # the measured dark run.
     try:
         if 'dip' in diag and 'run_left' in diag and 'run_right' in diag:
             l = int(diag['run_left'])
@@ -292,8 +206,7 @@ def save_interim_images(image_path, gap_x, valid, diag, out_dir):
     cv2.imwrite(os.path.join(out_dir, f'{base}_B_InterimResult2.jpg'),
                 interim2)
 
-    # Interim 3 — Canny edges on the ROI, helpful for visualising the
-    # narrow vertical gap edges.
+    # Interim 3 — Canny edges on the ROI.
     roi_gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
     edges    = cv2.Canny(roi_gray, 40, 120)
     interim3 = roi.copy()
@@ -301,7 +214,7 @@ def save_interim_images(image_path, gap_x, valid, diag, out_dir):
     cv2.imwrite(os.path.join(out_dir, f'{base}_B_InterimResult3.jpg'),
                 interim3)
 
-    # Final A — gap centre marked, with the ±3-px tolerance band drawn.
+    # Final A — gap centre marked, with the +/-3-px tolerance band drawn.
     final = roi.copy()
     if valid:
         cv2.line(final, (gap_x, 0), (gap_x, roi_h - 1), (0, 255, 0), 2)
@@ -317,7 +230,6 @@ def save_interim_images(image_path, gap_x, valid, diag, out_dir):
         cv2.putText(final, f'REJECTED: {reason}',
                     (10, 22), cv2.FONT_HERSHEY_SIMPLEX, 0.6,
                     (0, 0, 255), 2)
-        # Show in red where the (rejected) candidate was, for debugging.
         if diag is not None and 'candidate_x' in diag:
             cx = diag['candidate_x']
             cv2.line(final, (cx, 0), (cx, roi_h - 1), (0, 0, 255), 1)
@@ -336,7 +248,6 @@ def process_set(set_name):
     out_dir   = f'InterimResultsOf{set_name.replace(" ", "")}'
 
     if not os.path.isdir(input_dir):
-        print(f'[skip] {input_dir} not found')
         return
 
     os.makedirs(out_dir, exist_ok=True)
@@ -345,7 +256,6 @@ def process_set(set_name):
         f for f in os.listdir(input_dir) if f.lower().endswith('.jpg')
     )
     if not image_files:
-        print(f'[skip] {input_dir} contains no .jpg files')
         return
 
     results      = []
@@ -365,12 +275,6 @@ def process_set(set_name):
             1     if valid else 0,
         ])
 
-        note = ''
-        if not valid and diag is not None:
-            note = f' ({diag.get("reject_reason", "")})'
-        print(f'  {name}: x={gap_x if valid else -1}, '
-              f'valid={valid}{note}')
-
     csv_path = os.path.join(
         out_dir, f'PositionResultsOf{set_name.replace(" ", "")}.csv'
     )
@@ -382,10 +286,6 @@ def process_set(set_name):
             'Weld gap position valid? 0 = false, 1 = true',
         ])
         writer.writerows(results)
-
-    valids = sum(1 for r in results if r[2] == 1)
-    print(f'[{set_name}] {valids}/{len(results)} reported valid '
-          f'-> {csv_path}')
 
 
 # ──────────────────────────────────────────────────────────────────────────
