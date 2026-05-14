@@ -91,7 +91,7 @@ SEARCH_X_MAX_FRAC = 0.92
 # uncertain detection costs 0 points.
 MIN_DIP                = 25      # min baseline-minus-row dip (gray levels)
 MIN_GAP_WIDTH_PX       = 2       # narrower than this is noise
-MAX_GAP_WIDTH_PX       = 60      # wider than this is not a thin weld gap
+MAX_GAP_WIDTH_PX       = 20      # wider than this is not a thin weld gap
 MAX_COMPETITOR_RATIO   = 0.75    # ambiguous if 2nd peak >= 75 % of best
 COMPETITOR_SUPPRESS_PX = 80      # exclusion radius around the best peak
 MAX_TEMPORAL_JUMP_PX   = 80      # max x-shift between successive valid frames
@@ -232,6 +232,22 @@ def detect_weld_gap(image_path, prev_valid_x=None):
                 f'temporal jump {jump} px from prev {prev_valid_x}'
             )
             return -1, 0, diag
+
+    # Final refinement (post-validation): move the reported x to the
+    # local dip peak inside the measured dark run. This does not
+    # re-check width or other validations; those have already passed.
+    try:
+        if 'dip' in diag and 'run_left' in diag and 'run_right' in diag:
+            l = int(diag['run_left'])
+            r = int(diag['run_right'])
+            if 0 <= l <= r < len(diag['dip']):
+                local = diag['dip'][l:r+1]
+                if getattr(local, 'size', 0) > 0:
+                    rel = int(np.argmax(local))
+                    gap_x = l + rel
+                    diag['gap_x'] = gap_x
+    except Exception:
+        pass
 
     return gap_x, 1, diag
 
